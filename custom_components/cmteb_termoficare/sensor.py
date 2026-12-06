@@ -22,8 +22,9 @@ from .const import (
     CONF_STREET,
     DEFAULT_SCAN_INTERVAL_MINUTES,
     URL_CMTEB,
+    URL_CMTEB_PAGE,
 )
-from .parser import CmtebStatus, parse_cmteb_status
+from .parser import CmtebStatus, parse_cmteb_status, parse_status_page
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,19 +72,34 @@ class CmtebDataUpdateCoordinator(DataUpdateCoordinator[CmtebStatus]):
             update_interval=timedelta(minutes=scan_interval),
         )
 
-    async def _async_update_data(self) -> CmtebStatus:
-        """Fetch and parse the CMTEB outage feed."""
+    async def _fetch_outages(self) -> tuple[dict, str, str]:
+        """Return the outage data, its URL and parser name: status page first, then JSON feed.
+
+        CMTEB has swapped between these two sources before, so either one is enough.
+        """
         session = async_get_clientsession(self.hass)
-        headers = {
-            "User-Agent": "HomeAssistant CMTEB Termoficare/2.0",
-            "Accept": "application/json",
-            "Accept-Language": "ro-RO,ro;q=0.9,en;q=0.8",
-        }
+        headers = {"User-Agent": "HomeAssistant CMTEB Termoficare/2.0", "Accept-Language": "ro-RO,ro;q=0.9,en;q=0.8"}
+        timeout = aiohttp.ClientTimeout(total=30)
         try:
-            async with session.get(URL_CMTEB, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
+            async with session.get(URL_CMTEB_PAGE, headers=headers, timeout=timeout) as response:
                 response.raise_for_status()
-                data = await response.json(content_type=None)
+                return parse_status_page(await response.text(errors="replace")), URL_CMTEB_PAGE, "html"
+        except Exception as page_err:  # noqa: BLE001 - fall back to the other source.
+            _LOGGER.debug("CMTEB status page failed, trying the JSON feed: %s", page_err)
+            try:
+                async with session.get(URL_CMTEB, headers=headers, timeout=timeout) as response:
+                    response.raise_for_status()
+                    return await response.json(content_type=None), URL_CMTEB, "json"
+            except Exception as feed_err:
+                raise RuntimeError(f"status page: {page_err}; JSON feed: {feed_err}") from feed_err
+
+    async def _async_update_data(self) -> CmtebStatus:
+        """Fetch and parse the CMTEB outage data."""
+        try:
+            data, source_url, parser = await self._fetch_outages()
             status = parse_cmteb_status(data, self._street, self._block, self._punct_termic)
+            status.parser = parser
+            status.source_url = source_url
             _LOGGER.debug(
                 "CMTEB parsed status for %s %s: state=%s match=%s punct=%s status_type=%s eta=%s",
                 self._street,
@@ -137,5 +153,5 @@ class CmtebStatusSensor(CoordinatorEntity[CmtebDataUpdateCoordinator], SensorEnt
             "street": self._street,
             "block": self._block,
             "punct_termic_configured": self._punct_termic,
-            "source_url": URL_CMTEB,
+            "source_url": URL_CMTEB_PAGE,
         }
